@@ -62,7 +62,7 @@ static void pullup_cs(uint pin) {
 	gpio_pull_up(pin);
 }
 
-static void enable_spi() {
+static void enable_spi(void) {
 #ifdef PICO_DEFAULT_LED_PIN
 	/* Setup status LED */
 	gpio_init(PICO_DEFAULT_LED_PIN);
@@ -225,9 +225,10 @@ void s_cmd_s_pin_state() {
 
 void s_cmd_s_spi_cs() {
 	uint8_t cs = readbyte_blocking();
-	if (cs >= NUM_CS_AVAILABLE)
+	if (cs >= NUM_CS_AVAILABLE) {
 		sendbyte_blocking(S_NAK);
-	return;
+		return;
+	}
 
 	cs += SPI_CS_0;
 	if (spi_enabled) {
@@ -322,7 +323,7 @@ int main() {
 	/* Setup USB */
 	tusb_init();
 	/* Setup PL022 SPI */
-	enable_spi(baud);
+	enable_spi();
 
 	command_loop();
 }
