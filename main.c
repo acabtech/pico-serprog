@@ -179,6 +179,17 @@ void s_cmd_o_spiop(void) {
 	readbytes_blocking(&wlen, 3);
 	readbytes_blocking(&rlen, 3);
 
+	if (!spi_enabled) {
+		/* Consume write data to stay in sync, then fail the op */
+		while (wlen) {
+			uint32_t cur = MIN(wlen, sizeof buf);
+			readbytes_blocking(buf, cur);
+			wlen -= cur;
+		}
+		sendbyte_blocking(S_NAK);
+		return;
+	}
+
 	cs_select(cs_pin);
 
 	while (wlen) {
