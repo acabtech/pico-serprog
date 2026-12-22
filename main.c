@@ -121,104 +121,115 @@ static inline void cs_deselect(uint cs_pin) {
 	asm volatile("nop \n nop \n nop"); /* FIXME */
 }
 
-static void wait_for_read(void) {
+/* Both wait loops return 0 if the CDC connection is gone, so callers
+ * can bail out of the current command instead of spinning forever.
+ * Stale bytes from the dead session are dropped to keep the parser
+ * clean for the next host session. */
+
+static int wait_for_read(void) {
 	do
 	    tud_task();
-	while (!tud_cdc_n_available(CDC_ITF));
+	while (tud_cdc_n_connected(CDC_ITF) && !tud_cdc_n_available(CDC_ITF));
+	if (!tud_cdc_n_connected(CDC_ITF))
+		tud_cdc_n_read_flush(CDC_ITF);
+	return tud_cdc_n_connected(CDC_ITF);
 }
 
-static inline void readbytes_blocking(void *b, uint32_t len) {
+static inline int readbytes_blocking(void *b, uint32_t len) {
 	while (len) {
-		wait_for_read();
+		if (!wait_for_read())
+			return -1;
 		uint32_t r = tud_cdc_n_read(CDC_ITF, b, len);
 		b += r;
 		len -= r;
 	}
+	return 0;
 }
 
-static inline uint8_t readbyte_blocking(void) {
-	wait_for_read();
-	uint8_t b;
-	tud_cdc_n_read(CDC_ITF, &b, 1);
-	return b;
+static inline int readbyte_blocking(uint8_t *b) {
+	return readbytes_blocking(b, 1);
 }
 
-static void wait_for_write(void) {
+static int wait_for_write(void) {
 	do {
 		tud_task();
-	} while (!tud_cdc_n_write_available(CDC_ITF));
+	} while (tud_cdc_n_connected(CDC_ITF) && !tud_cdc_n_write_available(CDC_ITF));
+	if (!tud_cdc_n_connected(CDC_ITF))
+		tud_cdc_n_write_clear(CDC_ITF);
+	return tud_cdc_n_connected(CDC_ITF);
 }
 
-static inline void sendbytes_blocking(const void *b, uint32_t len) {
+static inline int sendbytes_blocking(const void *b, uint32_t len) {
 	while (len) {
-		wait_for_write();
+		if (!wait_for_write())
+			return -1;
 		uint32_t w = tud_cdc_n_write(CDC_ITF, b, len);
 		b += w;
 		len -= w;
 	}
+	return 0;
 }
 
-static inline void sendbyte_blocking(uint8_t b) {
-	wait_for_write();
-	tud_cdc_n_write(CDC_ITF, &b, 1);
+static inline int sendbyte_blocking(uint8_t b) {
+	return sendbytes_blocking(&b, 1);
 }
 
 void s_cmd_s_bustype(void) {
 	/* If SPI is among the requested bus types we succeed,
 	 * fail otherwise */
-	if ((uint8_t) readbyte_blocking() & (1 << 3))
+	uint8_t bus;
+	if (readbyte_blocking(&bus))
+		return;
+	if (bus & (1 << 3))
 		sendbyte_blocking(S_ACK);
 	else
 		sendbyte_blocking(S_NAK);
 }
 
 void s_cmd_o_spiop(void) {
-	static uint8_t buf[4096];
+	/* Whole operation must fit, matching the size advertised
+	 * by S_CMD_Q_SERBUF */
+	static uint8_t buf[0xFFFF];
 	uint32_t wlen = 0;
 	uint32_t rlen = 0;
-	readbytes_blocking(&wlen, 3);
-	readbytes_blocking(&rlen, 3);
+	if (readbytes_blocking(&wlen, 3) || readbytes_blocking(&rlen, 3))
+		return;
 
-	if (!spi_enabled) {
+	if (!spi_enabled || wlen > sizeof buf || rlen > sizeof buf) {
 		/* Consume write data to stay in sync, then fail the op */
 		while (wlen) {
 			uint32_t cur = MIN(wlen, sizeof buf);
-			readbytes_blocking(buf, cur);
+			if (readbytes_blocking(buf, cur))
+				return;
 			wlen -= cur;
 		}
 		sendbyte_blocking(S_NAK);
 		return;
 	}
 
+	/* Read the whole write payload and ACK before asserting CS:
+	 * no USB wait may happen while the target chip is selected */
+	if (readbytes_blocking(buf, wlen) || sendbyte_blocking(S_ACK))
+		return;
+
 	cs_select(cs_pin);
-
-	while (wlen) {
-		uint32_t cur = MIN(wlen, sizeof buf);
-		readbytes_blocking(buf, cur);
-		spi_write_blocking(SPI_IF, buf, cur);
-		wlen -= cur;
-	}
-
-	sendbyte_blocking(S_ACK);
-
-	while (rlen) {
-		uint32_t cur = MIN(rlen, sizeof buf);
-		spi_read_blocking(SPI_IF, 0, buf, cur);
-		sendbytes_blocking(buf, cur);
-		rlen -= cur;
-	}
-
+	spi_write_blocking(SPI_IF, buf, wlen);
+	spi_read_blocking(SPI_IF, 0, buf, rlen);
 	cs_deselect(cs_pin);
+
+	sendbytes_blocking(buf, rlen);
 }
 
 void s_cmd_s_spi_freq(void) {
 	uint32_t want_baud;
-	readbytes_blocking(&want_baud, 4);
+	if (readbytes_blocking(&want_baud, 4))
+		return;
 	if (want_baud) {
 		/* Set frequency */
 		baud = spi_set_baudrate(SPI_IF, want_baud);
 		/* Send back actual value */
-		sendbyte_blocking(S_ACK);
+		if (sendbyte_blocking(S_ACK))
+			return;
 		sendbytes_blocking(&baud, 4);
 	} else {
 		/* 0 Hz is reserved */
@@ -227,7 +238,10 @@ void s_cmd_s_spi_freq(void) {
 }
 
 void s_cmd_s_pin_state(void) {
-	if (readbyte_blocking())
+	uint8_t en;
+	if (readbyte_blocking(&en))
+		return;
+	if (en)
 		enable_spi();
 	else
 		disable_spi();
@@ -235,7 +249,9 @@ void s_cmd_s_pin_state(void) {
 }
 
 void s_cmd_s_spi_cs(void) {
-	uint8_t cs = readbyte_blocking();
+	uint8_t cs;
+	if (readbyte_blocking(&cs))
+		return;
 	if (cs >= NUM_CS_AVAILABLE) {
 		sendbyte_blocking(S_NAK);
 		return;
@@ -255,7 +271,9 @@ void s_cmd_s_spi_cs(void) {
 
 static void command_loop(void) {
 	while (1) {
-		uint8_t cmd = readbyte_blocking();
+		uint8_t cmd;
+		if (readbyte_blocking(&cmd))
+			continue;
 #ifdef PICO_DEFAULT_LED_PIN
 		gpio_put(PICO_DEFAULT_LED_PIN, 1);
 #endif
