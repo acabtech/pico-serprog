@@ -14,6 +14,7 @@
 
 #include "pico/stdlib.h"
 #include "pico/binary_info.h"
+#include "hardware/clocks.h"
 #include "hardware/spi.h"
 #include "tusb.h"
 #include "serprog.h"
@@ -224,7 +225,10 @@ void s_cmd_s_spi_freq(void) {
 	uint32_t want_baud;
 	if (readbytes_blocking(&want_baud, 4))
 		return;
-	if (want_baud) {
+	/* Lowest frequency the PL022 divider can represent */
+	uint32_t min_baud = clock_get_hz(clk_peri) / (254 * 256);
+	if (want_baud && want_baud <= clock_get_hz(clk_peri) &&
+	    want_baud >= min_baud) {
 		/* Set frequency */
 		baud = spi_set_baudrate(SPI_IF, want_baud);
 		/* Send back actual value */
@@ -232,7 +236,8 @@ void s_cmd_s_spi_freq(void) {
 			return;
 		sendbytes_blocking(&baud, 4);
 	} else {
-		/* 0 Hz is reserved */
+		/* 0 Hz is reserved; reject frequencies the divider
+		 * cannot represent to keep SSPCPSR valid */
 		sendbyte_blocking(S_NAK);
 	}
 }
